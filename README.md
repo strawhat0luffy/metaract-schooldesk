@@ -2,6 +2,8 @@
 
 Clean, calm, ultra-easy-to-use interactive web demo of a School Management Platform built for Indian school principals and office clerks.
 
+**Live demo:** https://strawhat0luffy.github.io/metaract-schooldesk/
+
 ## Quick Start
 
 ```bash
@@ -76,6 +78,22 @@ Visual cleanliness verified at 1280px laptop and 1024px tablet widths:
 - No horizontal table scrollbars
 - No text truncation on buttons
 - No overlapping badges
+
+## Deployment
+
+The demo is a static export hosted on GitHub Pages at https://strawhat0luffy.github.io/metaract-schooldesk/. Every push to `main` builds and deploys through `.github/workflows/deploy.yml`.
+
+To reproduce the Pages build locally:
+
+```bash
+# macOS / Linux
+NEXT_PUBLIC_BASE_PATH=/metaract-schooldesk npm run build
+
+# Windows PowerShell
+$env:NEXT_PUBLIC_BASE_PATH='/metaract-schooldesk'; npm run build
+```
+
+The generated `out/` folder can be served by any static file server.
 
 ---
 
