@@ -21,7 +21,6 @@ import {
   formatTime12h,
   getNowTimeLabel,
 } from "@/lib/format";
-import { formatWhatsAppNumberForDisplay } from "@/lib/whatsapp";
 import {
   createInitialSeedData,
   PRIYA_NAIR_ID,
@@ -145,7 +144,8 @@ interface SchoolContextValue {
     mode: PaymentMode,
     referenceNote?: string
   ) => FeeReceipt | null;
-  sendFeeReminder: (studentId: string, demoNumber?: string) => void;
+  sendFeeReminder: (studentId: string) => void;
+  sendBulkFeeReminders: (studentIds: string[], failedIds?: string[]) => void;
   updateSchoolProfile: (schoolName: string, principalName: string) => void;
   dismissDemoBanner: () => void;
   resetDemo: () => void;
@@ -817,20 +817,16 @@ export function SchoolProvider({ children }: { children: React.ReactNode }) {
   );
 
   const sendFeeReminder = useCallback(
-    (studentId: string, demoNumber?: string) => {
-      const prevData = data;
+    (studentId: string) => {
       const student = data.students.find((s) => s.id === studentId);
       if (!student) return;
       const balance = Math.max(0, student.totalFee - student.paidFee);
       if (balance <= 0) return;
 
-      const demoRoute = demoNumber
-        ? ` via demo number ${formatWhatsAppNumberForDisplay(demoNumber)}`
-        : "";
       const logEntry = makeLogEntry(
         "Ramesh Tiwari",
         "Office Clerk",
-        `Fee reminder opened in WhatsApp for ${student.parentName} (${student.name}, ${student.className}) for ${formatINR(balance)} due${demoRoute}`,
+        `Fee reminder sent on WhatsApp for ${student.parentName} (${student.name}, ${student.className}) for ${formatINR(balance)} due`,
         "Fees"
       );
 
@@ -840,10 +836,47 @@ export function SchoolProvider({ children }: { children: React.ReactNode }) {
       });
 
       showToast(
-        demoNumber
-          ? `Opening WhatsApp for ${student.parentName} (${formatINR(balance)} due) - demo number ${formatWhatsAppNumberForDisplay(demoNumber)}`
-          : `Opening WhatsApp for ${student.parentName} (${formatINR(balance)} due)`,
-        prevData
+        `WhatsApp reminder sent for ${student.name} (${formatINR(balance)} due)`
+      );
+    },
+    [data, showToast]
+  );
+
+  const sendBulkFeeReminders = useCallback(
+    (studentIds: string[], failedIds: string[] = []) => {
+      const sentStudents = data.students.filter((s) => studentIds.includes(s.id));
+      if (sentStudents.length === 0) return;
+
+      const totalDue = sentStudents.reduce(
+        (sum, s) => sum + Math.max(0, s.totalFee - s.paidFee),
+        0
+      );
+      const failedCount = failedIds.filter((id) => !studentIds.includes(id)).length;
+      const baseSummary = `${sentStudents.length} fee reminder${
+        sentStudents.length === 1 ? "" : "s"
+      } sent on WhatsApp (${formatINR(totalDue)} total due)`;
+      const logEntry = makeLogEntry(
+        "Ramesh Tiwari",
+        "Office Clerk",
+        failedCount > 0
+          ? `${baseSummary}; ${failedCount} could not be sent`
+          : baseSummary,
+        "Fees"
+      );
+
+      setData({
+        ...data,
+        changeHistory: [logEntry, ...data.changeHistory],
+      });
+
+      showToast(
+        failedCount > 0
+          ? `${sentStudents.length} reminder${
+              sentStudents.length === 1 ? "" : "s"
+            } sent, ${failedCount} failed`
+          : `${sentStudents.length} WhatsApp fee reminder${
+              sentStudents.length === 1 ? "" : "s"
+            } delivered (${formatINR(totalDue)} total due)`
       );
     },
     [data, showToast]
@@ -961,6 +994,7 @@ export function SchoolProvider({ children }: { children: React.ReactNode }) {
     saveClassAttendanceAndNotify,
     collectStudentFee,
     sendFeeReminder,
+    sendBulkFeeReminders,
     updateSchoolProfile,
     dismissDemoBanner,
     resetDemo,

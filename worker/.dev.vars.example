@@ -1,0 +1,7 @@
+# Copy to .dev.vars for local testing only. Never commit .dev.vars.
+# Local development uses the mock provider unless you set real credentials.
+REMINDER_PROVIDER=mock
+DEMO_WHATSAPP_NUMBER=919876543210
+CALLMEBOT_API_KEY=local-test-key
+ALLOWED_ORIGINS=https://strawhat0luffy.github.io,http://localhost:3000,http://127.0.0.1:4173
+SEND_DELAY_MS=1200

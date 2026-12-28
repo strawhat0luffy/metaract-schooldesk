@@ -1,15 +1,23 @@
 "use client";
 
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
+  AlertCircle,
   Bell,
+  CalendarClock,
   Check,
-  ExternalLink,
+  Info,
+  Loader2,
   MessageCircle,
+  MessageSquare,
   Printer,
+  RefreshCw,
   Send,
+  ShieldCheck,
   UserCheck,
+  Users,
   X,
+  XCircle,
 } from "lucide-react";
 import { useSchool } from "@/context/SchoolContext";
 import { CLASS_LIST } from "@/data/seedData";
@@ -20,13 +28,22 @@ import {
   numberToIndianWords,
 } from "@/lib/format";
 import {
-  buildFeeReminderMessage,
-  buildWhatsAppUrl,
-  loadInitialDemoWhatsAppNumber,
-  normalizeWhatsAppNumber,
-  openWhatsApp,
-  saveDemoWhatsAppNumber,
-} from "@/lib/whatsapp";
+  ReminderApiError,
+  sendFeeReminders,
+  toReminderStudentPayload,
+  type FeeReminderSendResult,
+} from "@/lib/reminders";
+import {
+  DEFAULT_AUTO_REMINDER_SCHEDULE,
+  MONTH_DAY_OPTIONS,
+  WEEKDAY_OPTIONS,
+  clearAutoReminderSchedule,
+  describeAutoReminderSchedule,
+  loadAutoReminderSchedule,
+  saveAutoReminderSchedule,
+  type AutoReminderSchedule,
+} from "@/lib/reminderSchedule";
+import { buildFeeReminderMessage } from "@/lib/whatsapp";
 import {
   ClassName,
   PaymentMode,
@@ -55,6 +72,15 @@ function renderWhatsAppPreview(text: string): React.ReactNode[] {
   });
 }
 
+type ReminderMode = "single" | "bulk";
+type ReminderPhase = "compose" | "sending" | "partial";
+
+interface ReminderDialogState {
+  mode: ReminderMode;
+  /** Every student included when the dialog was opened. */
+  students: Student[];
+}
+
 export function StudentsFeesScreen() {
   const {
     data,
@@ -68,6 +94,7 @@ export function StudentsFeesScreen() {
     saveClassAttendanceAndNotify,
     collectStudentFee,
     sendFeeReminder,
+    sendBulkFeeReminders,
     closeReceiptModal,
   } = useSchool();
 
@@ -81,23 +108,40 @@ export function StudentsFeesScreen() {
   const [feeAmountInput, setFeeAmountInput] = useState<string>("");
   const [paymentMode, setPaymentMode] = useState<PaymentMode>("UPI");
   const [paymentRef, setPaymentRef] = useState<string>("");
-  const [reminderStudent, setReminderStudent] = useState<Student | null>(null);
-  const [demoNumberInput, setDemoNumberInput] = useState<string>("");
-  const [reminderNumberError, setReminderNumberError] = useState<string | null>(
-    null
-  );
-  const demoNumberInputRef = useRef<HTMLInputElement>(null);
 
+  // Server-sent fee reminder dialog
+  const [reminderRequest, setReminderRequest] =
+    useState<ReminderDialogState | null>(null);
+  const [reminderPhase, setReminderPhase] =
+    useState<ReminderPhase>("compose");
+  const [reminderError, setReminderError] = useState<string | null>(null);
+  const [reminderResult, setReminderResult] =
+    useState<FeeReminderSendResult | null>(null);
+  const [reminderRetryStudents, setReminderRetryStudents] = useState<Student[]>(
+    []
+  );
+  const [sendingSeconds, setSendingSeconds] = useState(0);
+
+  // Preview-only automatic reminder plan (saved locally, never scheduled)
+  const [autoSchedule, setAutoSchedule] =
+    useState<AutoReminderSchedule | null>(null);
+  const [isScheduleModalOpen, setIsScheduleModalOpen] = useState(false);
+  const [scheduleDraft, setScheduleDraft] = useState<AutoReminderSchedule>(
+    DEFAULT_AUTO_REMINDER_SCHEDULE
+  );
+
+  const reminderPreviewStudent =
+    reminderRetryStudents[0] ?? reminderRequest?.students[0] ?? null;
   const reminderMessage = useMemo(
     () =>
-      reminderStudent
+      reminderPreviewStudent
         ? buildFeeReminderMessage({
             schoolName: data.schoolName,
-            student: reminderStudent,
+            student: reminderPreviewStudent,
             monthLabel: DEMO_MONTH_LABEL,
           })
         : "",
-    [data.schoolName, reminderStudent]
+    [data.schoolName, reminderPreviewStudent]
   );
 
   const classStudents = useMemo(
@@ -120,18 +164,44 @@ export function StudentsFeesScreen() {
     });
   }, [data.students, feeFilter]);
 
-  // Close local modals on Escape
+  const pendingStudents = useMemo(
+    () => data.students.filter((s) => s.totalFee - s.paidFee > 0),
+    [data.students]
+  );
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setAutoSchedule(loadAutoReminderSchedule());
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, []);
+
+  useEffect(() => {
+    if (reminderPhase !== "sending") return;
+    const timer = window.setInterval(() => {
+      setSendingSeconds((seconds) => seconds + 1);
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [reminderPhase]);
+
+  // Close local modals on Escape (never interrupt a send in progress)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        setWhatsappAbsentModalOpen(false);
-        setCollectFeeStudent(null);
-        setReminderStudent(null);
+      if (e.key !== "Escape") return;
+      setWhatsappAbsentModalOpen(false);
+      setCollectFeeStudent(null);
+      setIsScheduleModalOpen(false);
+      if (reminderPhase !== "sending") {
+        setReminderRequest(null);
+        setReminderPhase("compose");
+        setReminderError(null);
+        setReminderResult(null);
+        setReminderRetryStudents([]);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+  }, [reminderPhase]);
 
   const handleSaveAttendance = () => {
     saveClassAttendanceAndNotify(selectedClass);
@@ -163,31 +233,139 @@ export function StudentsFeesScreen() {
     }
   };
 
+  const resetReminderState = () => {
+    setReminderRequest(null);
+    setReminderPhase("compose");
+    setReminderError(null);
+    setReminderResult(null);
+    setReminderRetryStudents([]);
+    setSendingSeconds(0);
+  };
+
   const openReminderModal = (student: Student) => {
-    setDemoNumberInput(loadInitialDemoWhatsAppNumber());
-    setReminderNumberError(null);
-    setReminderStudent(student);
+    resetReminderState();
+    setReminderRequest({ mode: "single", students: [student] });
+  };
+
+  const openBulkReminderModal = () => {
+    if (pendingStudents.length === 0) return;
+    resetReminderState();
+    setReminderRequest({ mode: "bulk", students: pendingStudents });
+  };
+
+  const closeReminderModal = () => {
+    if (reminderPhase === "sending") return;
+    resetReminderState();
+  };
+
+  const submitReminders = async (targets: Student[]) => {
+    if (!reminderRequest || targets.length === 0) return;
+
+    setReminderError(null);
+    setReminderResult(null);
+    setSendingSeconds(0);
+    setReminderPhase("sending");
+
+    try {
+      const result = await sendFeeReminders({
+        schoolName: data.schoolName,
+        monthLabel: DEMO_MONTH_LABEL,
+        students: targets.map(toReminderStudentPayload),
+      });
+
+      const hasResults =
+        Array.isArray(result.results) && result.results.length > 0;
+      const failedIds = new Set(
+        hasResults
+          ? result.results!.filter((entry) => !entry.ok).map((entry) => entry.studentId)
+          : []
+      );
+      const failedStudents = hasResults
+        ? targets.filter((student) => failedIds.has(student.id))
+        : [];
+      const sentStudents = hasResults
+        ? targets.filter((student) => !failedIds.has(student.id))
+        : result.ok
+          ? targets
+          : [];
+      const sentIds = sentStudents.map((student) => student.id);
+
+      if (sentIds.length > 0) {
+        if (reminderRequest.mode === "single" && sentIds.length === 1) {
+          sendFeeReminder(sentIds[0]);
+        } else {
+          sendBulkFeeReminders(
+            sentIds,
+            failedStudents.map((student) => student.id)
+          );
+        }
+      }
+
+      if (result.ok) {
+        resetReminderState();
+        return;
+      }
+
+      if (sentIds.length > 0 && failedStudents.length > 0) {
+        setReminderRetryStudents(failedStudents);
+        setReminderResult(result);
+        setReminderPhase("partial");
+        return;
+      }
+
+      setReminderError(
+        result.error ??
+          "The reminder could not be sent. Please check the connection and try again."
+      );
+      setReminderPhase("compose");
+    } catch (error) {
+      setReminderError(
+        error instanceof ReminderApiError
+          ? error.message
+          : "Something went wrong while sending the reminder. Please try again."
+      );
+      setReminderPhase("compose");
+    }
   };
 
   const handleConfirmSendReminder = () => {
-    if (!reminderStudent) return;
-    const demoNumber = normalizeWhatsAppNumber(demoNumberInput);
-    if (!demoNumber) {
-      setReminderNumberError(
-        demoNumberInput.trim()
-          ? "That number doesn't look right. Use a 10-digit Indian mobile number or include the country code."
-          : "Enter the one WhatsApp number that should receive demo reminders."
-      );
-      demoNumberInputRef.current?.focus();
-      return;
-    }
-
-    saveDemoWhatsAppNumber(demoNumber);
-    const url = buildWhatsAppUrl(demoNumber, reminderMessage);
-    openWhatsApp(url);
-    sendFeeReminder(reminderStudent.id, demoNumber);
-    setReminderStudent(null);
+    if (!reminderRequest || reminderPhase === "sending") return;
+    const targets =
+      reminderRetryStudents.length > 0
+        ? reminderRetryStudents
+        : reminderRequest.students;
+    void submitReminders(targets);
   };
+
+  const openScheduleModal = () => {
+    setScheduleDraft(autoSchedule ?? DEFAULT_AUTO_REMINDER_SCHEDULE);
+    setIsScheduleModalOpen(true);
+  };
+
+  const handleSaveSchedule = (e: React.FormEvent) => {
+    e.preventDefault();
+    setAutoSchedule(saveAutoReminderSchedule(scheduleDraft));
+    setIsScheduleModalOpen(false);
+  };
+
+  const handleClearSchedule = () => {
+    clearAutoReminderSchedule();
+    setAutoSchedule(null);
+    setIsScheduleModalOpen(false);
+  };
+
+  const isBulkReminder = reminderRequest?.mode === "bulk";
+  const reminderTotal = reminderRequest?.students.length ?? 0;
+  const reminderDisplayStudents =
+    reminderRetryStudents.length > 0
+      ? reminderRetryStudents
+      : (reminderRequest?.students ?? []);
+  const reminderTargetsCount = reminderDisplayStudents.length;
+  const reminderDisplayTotal = reminderDisplayStudents.reduce(
+    (sum, s) => sum + Math.max(0, s.totalFee - s.paidFee),
+    0
+  );
+  const isRetryingReminder = isBulkReminder && reminderRetryStudents.length > 0;
 
   return (
     <div className="space-y-6">
@@ -432,13 +610,26 @@ export function StudentsFeesScreen() {
               })}
             </div>
 
-            <p className="text-[14px] font-medium text-[#475569] tabular-nums">
-              Total Unpaid:{" "}
-              <span className="font-bold text-[#B91C1C]">
-                {formatINR(pendingFeesSummary.totalPending)}
-              </span>{" "}
-              ({formatINR(pendingFeesSummary.overdueAmount)} overdue)
-            </p>
+            <div className="flex flex-wrap items-center gap-3">
+              <p className="text-[14px] font-medium text-[#475569] tabular-nums">
+                Total Unpaid:{" "}
+                <span className="font-bold text-[#B91C1C]">
+                  {formatINR(pendingFeesSummary.totalPending)}
+                </span>{" "}
+                ({formatINR(pendingFeesSummary.overdueAmount)} overdue)
+              </p>
+              {pendingStudents.length > 0 && (
+                <button
+                  id="send-all-reminders"
+                  type="button"
+                  onClick={openBulkReminderModal}
+                  className="inline-flex items-center gap-2 rounded-lg bg-[#15803D] px-4 py-2 text-[14px] font-semibold text-white hover:bg-[#166534] cursor-pointer whitespace-nowrap"
+                >
+                  <Send className="h-4 w-4" />
+                  Send to All ({pendingStudents.length})
+                </button>
+              )}
+            </div>
           </div>
 
           {/* Clean 5-Column Fee Register Table */}
@@ -555,6 +746,51 @@ export function StudentsFeesScreen() {
                 )}
               </tbody>
             </table>
+          </div>
+
+          {/* Preview-only automatic reminder plan */}
+          <div className="rounded-xl border border-[#E2E8F0] bg-white p-5">
+            <div className="flex flex-wrap items-start justify-between gap-4">
+              <div className="flex min-w-0 items-start gap-3.5">
+                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-[#EEF2FF] text-[#1B365D]">
+                  <CalendarClock className="h-5 w-5" />
+                </div>
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3 className="text-[15px] font-semibold text-[#0F172A]">
+                      Automatic Fee Reminders
+                    </h3>
+                    <span className="rounded-full border border-[#CBD5E1] bg-[#F8FAFC] px-2.5 py-0.5 text-[11px] font-semibold text-[#475569]">
+                      Preview only
+                    </span>
+                  </div>
+                  <p
+                    id="auto-reminder-plan-summary"
+                    className="mt-1 text-[14px] text-[#334155]"
+                  >
+                    {autoSchedule
+                      ? `${describeAutoReminderSchedule(autoSchedule)} · ${pendingStudents.length} parent${
+                          pendingStudents.length === 1 ? "" : "s"
+                        } with pending fees`
+                      : "No recurring plan saved yet. Configure a schedule to show how automatic reminders would work."}
+                  </p>
+                  <p className="mt-1 text-[12.5px] leading-relaxed text-[#64748B]">
+                    This is a demo preview. Nothing runs in the background or
+                    sends automatically — reminders go out only when you press
+                    Send Reminder or Send to All.
+                  </p>
+                </div>
+              </div>
+              <button
+                id="auto-reminder-configure"
+                type="button"
+                onClick={openScheduleModal}
+                className="inline-flex items-center gap-2 rounded-lg border border-[#CBD5E1] bg-white px-4 py-2 text-[14px] font-semibold text-[#1B365D] hover:bg-[#F8FAFC] cursor-pointer whitespace-nowrap"
+              >
+                <CalendarClock className="h-4 w-4" />
+                {autoSchedule ? "Edit Schedule" : "Configure Schedule"}
+              </button>
+            </div>
           </div>
         </div>
       )}
@@ -785,137 +1021,515 @@ export function StudentsFeesScreen() {
         </div>
       )}
 
-      {/* MODAL 3: Live WhatsApp Fee Reminder */}
-      {reminderStudent && (
+      {/* MODAL 3: Server-sent WhatsApp Fee Reminder */}
+      {reminderRequest && (
         <div
           className="no-print fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 p-4"
-          onClick={() => setReminderStudent(null)}
+          onClick={closeReminderModal}
         >
           <div
-            className="flex max-h-[calc(100vh-2rem)] w-full max-w-lg flex-col rounded-xl border border-[#E2E8F0] bg-white shadow-xl"
+            id="fee-reminder-dialog"
+            className="flex max-h-[calc(100vh-2rem)] w-full max-w-xl flex-col rounded-xl border border-[#E2E8F0] bg-white shadow-xl"
             onClick={(e) => e.stopPropagation()}
             role="dialog"
             aria-modal="true"
             aria-labelledby="fee-reminder-title"
           >
-            <div className="flex items-center justify-between border-b border-[#E2E8F0] px-6 py-4">
-              <div className="flex items-center gap-2.5">
-                <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-[#ECFDF5] text-[#15803D]">
-                  <MessageCircle className="h-5 w-5" />
+            <div className="flex items-center justify-between gap-4 border-b border-[#E2E8F0] px-6 py-4">
+              <div className="flex min-w-0 items-center gap-3">
+                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-[#DCFCE7] text-[#15803D]">
+                  <MessageSquare className="h-5 w-5" />
                 </div>
-                <div>
-                  <h2
+                <div className="min-w-0">
+                  <h3
                     id="fee-reminder-title"
-                    className="text-[17px] font-semibold text-[#0F172A]"
+                    className="text-[17px] font-bold text-[#0F172A]"
                   >
-                    Send WhatsApp Fee Reminder
-                  </h2>
-                  <p className="text-[13px] text-[#64748B]">
-                    To parent: {reminderStudent.parentName} ·{" "}
-                    {reminderStudent.name} ({reminderStudent.className})
+                    {isBulkReminder
+                      ? "Send WhatsApp Fee Reminders"
+                      : "Send WhatsApp Fee Reminder"}
+                  </h3>
+                  <p className="truncate text-[13px] text-[#64748B]">
+                    {isBulkReminder && reminderPreviewStudent
+                      ? `${reminderTotal} parents with pending fees · one personalised message each`
+                      : reminderPreviewStudent
+                        ? `To parent: ${reminderPreviewStudent.parentName} · ${reminderPreviewStudent.name} (${reminderPreviewStudent.className})`
+                        : ""}
                   </p>
                 </div>
               </div>
               <button
                 type="button"
-                onClick={() => setReminderStudent(null)}
-                aria-label="Close modal"
-                className="rounded-lg p-1.5 text-[#64748B] hover:bg-slate-100 cursor-pointer"
+                onClick={closeReminderModal}
+                disabled={reminderPhase === "sending"}
+                className="rounded-lg p-1.5 text-[#64748B] hover:bg-[#F1F5F9] cursor-pointer disabled:cursor-not-allowed disabled:opacity-40"
+                aria-label="Close fee reminder"
               >
-                <X className="h-5 w-5" />
+                <X className="h-4 w-4" />
               </button>
             </div>
 
-            <div className="overflow-y-auto px-6 py-5">
-              <div className="rounded-xl border border-[#BBF7D0] bg-[#ECFDF5]/70 p-4 text-[14px] leading-relaxed text-[#0F172A]">
-                <p className="whitespace-pre-line">
-                  {renderWhatsAppPreview(reminderMessage)}
+            <div className="space-y-4 overflow-y-auto px-6 py-5">
+              {reminderPhase === "partial" && reminderResult ? (
+                <div className="rounded-xl border border-[#FDE68A] bg-[#FFFBEB] p-4">
+                  <div className="flex items-start gap-3">
+                    <AlertCircle className="mt-0.5 h-5 w-5 shrink-0 text-[#B45309]" />
+                    <div className="min-w-0">
+                      <p className="text-[15px] font-bold text-[#78350F]">
+                        Only part of the batch was sent
+                      </p>
+                      <p
+                        id="reminder-partial-summary"
+                        className="mt-1 text-[13.5px] leading-relaxed text-[#78350F]"
+                      >
+                        {reminderResult.sent} of {reminderResult.total}{" "}
+                        reminders were delivered. {reminderResult.failed} could
+                        not be sent and can be retried without messaging the
+                        others again.
+                      </p>
+                    </div>
+                  </div>
+                  <ul className="mt-3 max-h-40 space-y-1 overflow-y-auto rounded-lg border border-[#FDE68A] bg-white/70 p-3 text-[13px] text-[#78350F]">
+                    {reminderRetryStudents.map((student) => (
+                      <li
+                        key={student.id}
+                        className="flex items-center justify-between gap-3"
+                      >
+                        <span className="truncate font-medium">
+                          {student.name}
+                        </span>
+                        <span className="shrink-0 tabular-nums">
+                          {formatINR(
+                            Math.max(0, student.totalFee - student.paidFee)
+                          )}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ) : (
+                <>
+                  {isBulkReminder && (
+                    <div className="rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-4">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <p className="inline-flex items-center gap-2 text-[14px] font-semibold text-[#0F172A]">
+                          <Users className="h-4 w-4 text-[#1B365D]" />
+                          {isRetryingReminder
+                            ? `Still to send (${reminderTargetsCount})`
+                            : `Recipients (${reminderTargetsCount})`}
+                        </p>
+                        <p className="text-[13px] font-semibold text-[#B91C1C] tabular-nums">
+                          Total due: {formatINR(reminderDisplayTotal)}
+                        </p>
+                      </div>
+                      <ul className="mt-3 max-h-44 divide-y divide-[#E2E8F0] overflow-y-auto rounded-lg border border-[#E2E8F0] bg-white">
+                        {reminderDisplayStudents.map((student) => (
+                          <li
+                            key={student.id}
+                            className="flex items-center justify-between gap-3 px-3 py-2"
+                          >
+                            <div className="min-w-0">
+                              <p className="truncate text-[13.5px] font-semibold text-[#0F172A]">
+                                {student.name}
+                              </p>
+                              <p className="truncate text-[12px] text-[#64748B]">
+                                {student.className} · Roll {student.rollNo} ·{" "}
+                                {student.parentName}
+                              </p>
+                            </div>
+                            <span className="shrink-0 text-[13.5px] font-bold text-[#B91C1C] tabular-nums">
+                              {formatINR(
+                                Math.max(0, student.totalFee - student.paidFee)
+                              )}
+                            </span>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+
+                  <div className="rounded-xl border border-[#BBF7D0] bg-[#F0FDF4] p-4">
+                    <p className="text-[12px] font-semibold uppercase tracking-wide text-[#166534]">
+                      {isBulkReminder
+                        ? `Sample message preview — ${reminderPreviewStudent?.name ?? ""}`
+                        : "Message preview"}
+                    </p>
+                    <p className="mt-2 whitespace-pre-line text-[14px] leading-relaxed text-[#0F172A]">
+                      {renderWhatsAppPreview(reminderMessage)}
+                    </p>
+                    {isBulkReminder && (
+                      <p className="mt-3 border-t border-[#BBF7D0] pt-2.5 text-[12.5px] leading-relaxed text-[#166534]">
+                        Every parent on the list receives their own version of
+                        this message with their child&apos;s name and exact
+                        balance due.
+                      </p>
+                    )}
+                  </div>
+                </>
+              )}
+
+              <div className="flex items-start gap-3 rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] px-4 py-3">
+                <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-[#1B365D]" />
+                <p className="text-[12.5px] leading-relaxed text-[#475569]">
+                  <span className="font-semibold text-[#0F172A]">
+                    Automatic delivery.
+                  </span>{" "}
+                  Reminders are sent privately from the school&apos;s connected
+                  WhatsApp line. No number entry and no WhatsApp window is
+                  needed on this device.
                 </p>
               </div>
 
-              <div className="mt-4 rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-4">
-                <div className="flex flex-wrap items-center justify-between gap-2">
+              {reminderError && reminderPhase !== "sending" && (
+                <div
+                  id="reminder-send-error"
+                  role="alert"
+                  className="flex items-start gap-3 rounded-xl border border-[#FECACA] bg-[#FEF2F2] px-4 py-3"
+                >
+                  <XCircle className="mt-0.5 h-4 w-4 shrink-0 text-[#B91C1C]" />
+                  <p className="text-[13px] font-medium leading-relaxed text-[#B91C1C]">
+                    {reminderError}
+                  </p>
+                </div>
+              )}
+
+              {reminderPhase === "sending" && (
+                <div
+                  id="reminder-sending-status"
+                  role="status"
+                  aria-live="polite"
+                  className="rounded-xl border border-[#BFDBFE] bg-[#EFF6FF] px-4 py-3"
+                >
+                  <div className="flex items-center gap-3">
+                    <Loader2 className="h-5 w-5 shrink-0 animate-spin text-[#1D4ED8]" />
+                    <div className="min-w-0 flex-1">
+                      <p className="text-[14px] font-semibold text-[#1E3A8A]">
+                        {isBulkReminder
+                          ? `Sending ${reminderTargetsCount} reminder${
+                              reminderTargetsCount === 1 ? "" : "s"
+                            }…`
+                          : "Sending reminder…"}
+                      </p>
+                      <p className="text-[12.5px] text-[#3B5B8C] tabular-nums">
+                        Delivering through WhatsApp · {sendingSeconds}s elapsed
+                      </p>
+                    </div>
+                  </div>
+                  <div className="mt-3 h-1.5 overflow-hidden rounded-full bg-[#DBEAFE]">
+                    <div className="h-full w-1/2 animate-pulse rounded-full bg-[#2563EB]" />
+                  </div>
+                  {isBulkReminder && reminderTargetsCount > 1 && (
+                    <p className="mt-2 text-[12px] leading-relaxed text-[#3B5B8C]">
+                      Bulk reminders are sent one at a time with a short gap
+                      between messages, so this can take a few seconds.
+                    </p>
+                  )}
+                </div>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#E2E8F0] bg-[#F8FAFC] px-6 py-4">
+              <p className="min-w-[200px] flex-1 text-[12.5px] leading-relaxed text-[#64748B]">
+                {reminderPhase === "partial"
+                  ? "Delivered reminders are already logged. Retry only the failed ones."
+                  : reminderPhase === "sending"
+                    ? "Please keep this window open until delivery finishes."
+                    : isRetryingReminder
+                      ? `Only the ${reminderTargetsCount} failed reminder${
+                          reminderTargetsCount === 1 ? "" : "s"
+                        } will be retried.`
+                      : "Pressing send delivers the message immediately. Nothing opens on this device."}
+              </p>
+              <div className="flex items-center gap-2.5">
+                {reminderPhase === "partial" ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={closeReminderModal}
+                      className="rounded-lg border border-[#CBD5E1] bg-white px-4 py-2.5 text-[14px] font-semibold text-[#334155] hover:bg-[#F1F5F9] cursor-pointer"
+                    >
+                      Close
+                    </button>
+                    <button
+                      id="confirm-send-reminder"
+                      type="button"
+                      onClick={handleConfirmSendReminder}
+                      className="inline-flex items-center gap-2 rounded-lg bg-[#16A34A] px-4 py-2.5 text-[14px] font-semibold text-white hover:bg-[#15803D] cursor-pointer"
+                    >
+                      <RefreshCw className="h-4 w-4" />
+                      Retry {reminderResult?.failed ?? 0} Failed
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      onClick={closeReminderModal}
+                      disabled={reminderPhase === "sending"}
+                      className="rounded-lg border border-[#CBD5E1] bg-white px-4 py-2.5 text-[14px] font-semibold text-[#334155] hover:bg-[#F1F5F9] cursor-pointer disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      id="confirm-send-reminder"
+                      type="button"
+                      onClick={handleConfirmSendReminder}
+                      disabled={reminderPhase === "sending"}
+                      className="inline-flex items-center gap-2 rounded-lg bg-[#16A34A] px-4 py-2.5 text-[14px] font-semibold text-white hover:bg-[#15803D] cursor-pointer disabled:cursor-wait disabled:bg-[#15803D]/80"
+                    >
+                      {reminderPhase === "sending" ? (
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                      ) : reminderError || isRetryingReminder ? (
+                        <RefreshCw className="h-4 w-4" />
+                      ) : (
+                        <Send className="h-4 w-4" />
+                      )}
+                      {reminderPhase === "sending"
+                        ? isBulkReminder
+                          ? `Sending ${reminderTargetsCount} reminder${
+                              reminderTargetsCount === 1 ? "" : "s"
+                            }…`
+                          : "Sending reminder…"
+                        : isRetryingReminder
+                          ? `Retry ${reminderTargetsCount} Failed`
+                          : reminderError
+                            ? isBulkReminder
+                              ? `Try Again (${reminderTargetsCount})`
+                              : "Try Again"
+                            : isBulkReminder
+                              ? `Send All ${reminderTotal} Reminder${
+                                  reminderTotal === 1 ? "" : "s"
+                                }`
+                              : "Send Reminder"}
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL 3B: Preview-only Automatic Reminder Schedule */}
+      {isScheduleModalOpen && (
+        <div
+          className="no-print fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 p-4"
+          onClick={() => setIsScheduleModalOpen(false)}
+        >
+          <form
+            id="auto-reminder-dialog"
+            onSubmit={handleSaveSchedule}
+            className="flex max-h-[calc(100vh-2rem)] w-full max-w-lg flex-col rounded-xl border border-[#E2E8F0] bg-white shadow-xl"
+            onClick={(e) => e.stopPropagation()}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="auto-reminder-title"
+          >
+            <div className="flex items-center justify-between gap-4 border-b border-[#E2E8F0] px-6 py-4">
+              <div className="flex min-w-0 items-center gap-3">
+                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-[#EEF2FF] text-[#1B365D]">
+                  <CalendarClock className="h-5 w-5" />
+                </div>
+                <div className="min-w-0">
+                  <h3
+                    id="auto-reminder-title"
+                    className="text-[17px] font-bold text-[#0F172A]"
+                  >
+                    Automatic Fee Reminders
+                  </h3>
+                  <p className="truncate text-[13px] text-[#64748B]">
+                    Preview-only plan for recurring reminders
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsScheduleModalOpen(false)}
+                className="rounded-lg p-1.5 text-[#64748B] hover:bg-[#F1F5F9] cursor-pointer"
+                aria-label="Close automatic reminder settings"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="space-y-4 overflow-y-auto px-6 py-5">
+              <div className="flex items-start gap-3 rounded-xl border border-[#FDE68A] bg-[#FFFBEB] px-4 py-3">
+                <Info className="mt-0.5 h-4 w-4 shrink-0 text-[#B45309]" />
+                <p className="text-[12.5px] leading-relaxed text-[#78350F]">
+                  This plan is a demo preview. Saving it does not schedule any
+                  background job and no message is sent automatically. In this
+                  demo, reminders go out only when you press{" "}
+                  <span className="font-semibold">Send Reminder</span> or{" "}
+                  <span className="font-semibold">Send to All</span>.
+                </p>
+              </div>
+
+              <fieldset>
+                <legend className="text-[13px] font-semibold text-[#0F172A]">
+                  Frequency
+                </legend>
+                <div className="mt-2 grid grid-cols-3 gap-2">
+                  {(["Daily", "Weekly", "Monthly"] as const).map((frequency) => {
+                    const selected = scheduleDraft.frequency === frequency;
+                    return (
+                      <button
+                        key={frequency}
+                        id={`auto-reminder-frequency-${frequency.toLowerCase()}`}
+                        type="button"
+                        aria-pressed={selected}
+                        onClick={() =>
+                          setScheduleDraft((draft) => ({
+                            ...draft,
+                            frequency,
+                          }))
+                        }
+                        className={`rounded-lg border px-3 py-2.5 text-[14px] font-semibold cursor-pointer ${
+                          selected
+                            ? "border-[#1B365D] bg-[#1B365D] text-white"
+                            : "border-[#CBD5E1] bg-white text-[#334155] hover:bg-[#F8FAFC]"
+                        }`}
+                      >
+                        {frequency}
+                      </button>
+                    );
+                  })}
+                </div>
+              </fieldset>
+
+              <div className="grid gap-4 sm:grid-cols-2">
+                {scheduleDraft.frequency === "Weekly" && (
+                  <div>
+                    <label
+                      htmlFor="auto-reminder-weekday"
+                      className="text-[13px] font-semibold text-[#0F172A]"
+                    >
+                      Send on
+                    </label>
+                    <select
+                      id="auto-reminder-weekday"
+                      value={scheduleDraft.weekday}
+                      onChange={(e) =>
+                        setScheduleDraft((draft) => ({
+                          ...draft,
+                          weekday: Number(e.target.value),
+                        }))
+                      }
+                      className="mt-1.5 w-full rounded-lg border border-[#CBD5E1] bg-white px-3 py-2.5 text-[14px] text-[#0F172A] outline-none focus:border-[#1B365D] focus:ring-2 focus:ring-[#DBEAFE]"
+                    >
+                      {WEEKDAY_OPTIONS.map((option) => (
+                        <option key={option.value} value={option.value}>
+                          {option.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+
+                {scheduleDraft.frequency === "Monthly" && (
+                  <div>
+                    <label
+                      htmlFor="auto-reminder-day"
+                      className="text-[13px] font-semibold text-[#0F172A]"
+                    >
+                      Day of month
+                    </label>
+                    <select
+                      id="auto-reminder-day"
+                      value={scheduleDraft.dayOfMonth}
+                      onChange={(e) =>
+                        setScheduleDraft((draft) => ({
+                          ...draft,
+                          dayOfMonth: Number(e.target.value),
+                        }))
+                      }
+                      className="mt-1.5 w-full rounded-lg border border-[#CBD5E1] bg-white px-3 py-2.5 text-[14px] text-[#0F172A] outline-none focus:border-[#1B365D] focus:ring-2 focus:ring-[#DBEAFE]"
+                    >
+                      {MONTH_DAY_OPTIONS.map((day) => (
+                        <option key={day} value={day}>
+                          Day {day}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+
+                <div>
                   <label
-                    htmlFor="demo-whatsapp-number"
+                    htmlFor="auto-reminder-time"
                     className="text-[13px] font-semibold text-[#0F172A]"
                   >
-                    Demo routing number
+                    Send time
                   </label>
-                  <span className="inline-flex items-center gap-1.5 rounded-full bg-[#DCFCE7] px-2.5 py-0.5 text-[11px] font-semibold text-[#166534]">
-                    <span className="h-1.5 w-1.5 rounded-full bg-[#16A34A]" />
-                    One number for all reminders
-                  </span>
-                </div>
-                <input
-                  ref={demoNumberInputRef}
-                  id="demo-whatsapp-number"
-                  type="tel"
-                  inputMode="tel"
-                  autoComplete="tel"
-                  value={demoNumberInput}
-                  onChange={(e) => {
-                    setDemoNumberInput(e.target.value);
-                    if (reminderNumberError) setReminderNumberError(null);
-                  }}
-                  placeholder="e.g. 98765 43210 or 919876543210"
-                  aria-invalid={Boolean(reminderNumberError)}
-                  aria-describedby={
-                    reminderNumberError
-                      ? "demo-whatsapp-help demo-whatsapp-error"
-                      : "demo-whatsapp-help"
-                  }
-                  className={`mt-2 w-full rounded-lg border bg-white px-3.5 py-2.5 text-[15px] text-[#0F172A] outline-none transition-colors placeholder:text-[#94A3B8] focus:border-[#15803D] focus:ring-2 focus:ring-[#15803D]/20 ${
-                    reminderNumberError
-                      ? "border-[#DC2626]"
-                      : "border-[#CBD5E1]"
-                  }`}
-                />
-                {reminderNumberError ? (
-                  <p
-                    id="demo-whatsapp-error"
-                    role="alert"
-                    className="mt-1.5 text-[13px] font-medium text-[#B91C1C]"
-                  >
-                    {reminderNumberError}
+                  <input
+                    id="auto-reminder-time"
+                    type="time"
+                    required
+                    value={scheduleDraft.time}
+                    onChange={(e) =>
+                      setScheduleDraft((draft) => ({
+                        ...draft,
+                        time: e.target.value,
+                      }))
+                    }
+                    className="mt-1.5 w-full rounded-lg border border-[#CBD5E1] bg-white px-3 py-2.5 text-[14px] text-[#0F172A] outline-none focus:border-[#1B365D] focus:ring-2 focus:ring-[#DBEAFE]"
+                  />
+                  <p className="mt-1.5 text-[12px] text-[#64748B]">
+                    School local time (24-hour clock).
                   </p>
-                ) : null}
+                </div>
+              </div>
+
+              <div className="rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-4">
+                <p className="text-[12px] font-semibold uppercase tracking-wide text-[#64748B]">
+                  Plan summary
+                </p>
                 <p
-                  id="demo-whatsapp-help"
-                  className="mt-1.5 text-[12.5px] leading-relaxed text-[#64748B]"
+                  id="auto-reminder-summary"
+                  className="mt-1 text-[15px] font-semibold text-[#0F172A]"
                 >
-                  Demo mode: every fee reminder goes to this single WhatsApp
-                  number instead of each parent&apos;s saved contact. Enter a
-                  10-digit Indian mobile number or include the country code.
-                  Saved on this device.
+                  {describeAutoReminderSchedule(scheduleDraft)}
+                </p>
+                <p className="mt-1 text-[12.5px] leading-relaxed text-[#64748B]">
+                  Would remind {pendingStudents.length} parent
+                  {pendingStudents.length === 1 ? "" : "s"} with pending fees (
+                  {formatINR(pendingFeesSummary.totalPending)} total due) if
+                  automatic sending were enabled.
                 </p>
               </div>
             </div>
 
-            <div className="border-t border-[#E2E8F0] px-6 py-3.5">
-              <p className="mb-2.5 text-[12px] leading-snug text-[#64748B]">
-                Opens WhatsApp with the message ready to send. Nothing is sent
-                until you press send inside WhatsApp.
-              </p>
-              <div className="flex justify-end gap-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#E2E8F0] bg-[#F8FAFC] px-6 py-4">
+              <div>
+                {autoSchedule && (
+                  <button
+                    id="auto-reminder-remove"
+                    type="button"
+                    onClick={handleClearSchedule}
+                    className="rounded-lg px-3 py-2.5 text-[14px] font-semibold text-[#B91C1C] hover:bg-[#FEF2F2] cursor-pointer"
+                  >
+                    Remove Plan
+                  </button>
+                )}
+              </div>
+              <div className="flex items-center gap-2.5">
                 <button
                   type="button"
-                  onClick={() => setReminderStudent(null)}
-                  className="rounded-lg border border-[#E2E8F0] bg-white px-4 py-2 text-[15px] font-medium text-[#334155] hover:bg-slate-50 cursor-pointer"
+                  onClick={() => setIsScheduleModalOpen(false)}
+                  className="rounded-lg border border-[#CBD5E1] bg-white px-4 py-2.5 text-[14px] font-semibold text-[#334155] hover:bg-[#F1F5F9] cursor-pointer"
                 >
                   Cancel
                 </button>
                 <button
-                  type="button"
-                  onClick={handleConfirmSendReminder}
-                  className="inline-flex items-center gap-2 rounded-lg bg-[#15803D] px-5 py-2 text-[15px] font-medium text-white hover:bg-[#166534] cursor-pointer"
+                  id="auto-reminder-save"
+                  type="submit"
+                  className="inline-flex items-center gap-2 rounded-lg bg-[#1B365D] px-4 py-2.5 text-[14px] font-semibold text-white hover:bg-[#142A4A] cursor-pointer"
                 >
-                  <Send className="h-4 w-4" />
-                  Send on WhatsApp
-                  <ExternalLink className="h-3.5 w-3.5 opacity-80" />
+                  <CalendarClock className="h-4 w-4" />
+                  Save Plan (Preview)
                 </button>
               </div>
             </div>
-          </div>
+          </form>
         </div>
       )}
 

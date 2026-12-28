@@ -19,7 +19,7 @@ Open [http://localhost:3000](http://localhost:3000).
 - **Today** — Overview with 3 summary cards, attention items, and frequent latecomers
 - **Staff Attendance** — Digital register with 4-state status buttons, salary cut rules drawer, and substitute assignment
 - **Salary & Leaves** — Monthly salary sheet with printable payslips, and leave request approvals
-- **Students & Fees** — Class attendance with WhatsApp parent alerts, and fee register with printable receipts and demo WhatsApp fee reminders
+- **Students & Fees** — Class attendance with WhatsApp parent alerts, and fee register with printable receipts, server-sent WhatsApp fee reminders (single and Send to All), and a preview-only automatic reminder plan
 - **More Features** — 8-module sales roadmap with explanation modals
 
 ### Teacher View (3 screens)
@@ -38,21 +38,40 @@ Open [http://localhost:3000](http://localhost:3000).
 - **Change History** — Tamper-proof timestamped log of every edit
 - **Print Support** — Payslips and fee receipts print cleanly via `window.print()`
 
-## Demo WhatsApp Fee Reminders
+## WhatsApp Fee Reminders (Server-Sent)
 
-In **Principal → Students & Fees → Fee Register**, click **Send Reminder** on any overdue or partial student. The modal previews the exact message (parent name, student, class, roll number, total fee, paid amount, balance due) and asks for one destination number.
+In **Principal → Students & Fees → Fee Register**, every overdue or partial student has a **Send Reminder** button, and **Send to All (13)** sits beside the total unpaid summary.
 
-- Enter a 10-digit Indian mobile number or a number with country code, then click **Send on WhatsApp**. WhatsApp opens in a new tab with the message ready; nothing is sent until you press send inside WhatsApp.
-- Every reminder in the demo goes to that one number instead of the parent's saved contact. The number is saved in this browser, so later reminders are prefilled.
-- This is a static-site demo with no backend, so it uses WhatsApp's click-to-chat link rather than sending messages automatically.
-- Optional: set `NEXT_PUBLIC_DEMO_WHATSAPP_NUMBER` at build time to prefill a default number. For GitHub Pages, add a repository Actions variable with the same name (for example `919876543210`); the deploy workflow passes it to the build. A number entered in the modal overrides it in that browser.
+- Clicking **Send Reminder** opens a modal with the exact message preview (parent, student, class, roll number, total fee, paid, balance due). There is **no number field and no click-to-chat**: pressing **Send Reminder** calls the backend, which sends the message straight to the single demo number configured on the server.
+- **Send to All (13)** lists every student with pending fees, shows the total due, previews a sample message, and sends each parent their own personalised reminder with a short gap between messages. The backend always uses the one configured demo number, never the parent's saved contact.
+- While sending, the modal shows a delivery status and locks the buttons. Success closes the modal, adds entries to Change History, and shows a confirmation toast. If a bulk send is only partly delivered, the modal lists the failed students and retries only those.
+- **Automatic Fee Reminders** card: a clearly labelled **Preview only** plan (Daily / Weekly / Monthly + time) saved in this browser. It does not schedule background jobs or send anything automatically; it only previews what recurring reminders would look like.
+
+### Backend setup
+
+The backend is a Cloudflare Worker in [`worker/`](worker/README.md) that sends through CallMeBot (free, personal-use WhatsApp relay) by default, with Twilio as an alternative. See [`worker/README.md`](worker/README.md) for full setup, API, and security notes.
+
+1. Get a CallMeBot key for the friend's demo WhatsApp number (instructions in `worker/README.md`).
+2. Deploy the Worker and set its secrets:
+
+   ```bash
+   cd worker
+   npm install
+   npx wrangler secret put DEMO_WHATSAPP_NUMBER
+   npx wrangler secret put CALLMEBOT_API_KEY
+   npx wrangler deploy
+   ```
+
+3. Add a GitHub Actions repository **variable** `NEXT_PUBLIC_REMINDER_API_URL` with the deployed Worker URL (for example `https://metaract-schooldesk-reminders.<subdomain>.workers.dev`).
+4. Push to `main` so the Pages workflow rebuilds the demo with that URL.
+
+For local development against a mock Worker that sends nothing:
 
 ```bash
-# macOS / Linux
-NEXT_PUBLIC_DEMO_WHATSAPP_NUMBER=919876543210 npm run build
-
-# Windows PowerShell
-$env:NEXT_PUBLIC_DEMO_WHATSAPP_NUMBER='919876543210'; npm run build
+cd worker
+npx wrangler dev --port 8787 --var REMINDER_PROVIDER:mock --var DEMO_WHATSAPP_NUMBER:919876543210 --var CALLMEBOT_API_KEY:test-key
+# in a second terminal, from the repo root:
+$env:NEXT_PUBLIC_REMINDER_API_URL='http://127.0.0.1:8787'; npm run build
 ```
 
 ## Tech Stack
@@ -62,6 +81,7 @@ $env:NEXT_PUBLIC_DEMO_WHATSAPP_NUMBER='919876543210'; npm run build
 - Tailwind CSS 4
 - Lucide React icons
 - React Context (centralized state)
+- Cloudflare Workers backend (`worker/`) for server-sent WhatsApp reminders
 
 ## Seed Data
 
@@ -87,8 +107,9 @@ Built for strict, non-technical Indian school principals (age 45–60) who must 
 ## Verification
 
 ```bash
-npm run lint   # Zero errors, zero warnings
-npm run build  # Zero TypeScript errors
+npm run lint                      # Zero errors, zero warnings
+npm run build                     # Zero TypeScript errors
+cd worker && npm test             # Worker API tests (no real messages sent)
 ```
 
 Visual cleanliness verified at 1280px laptop and 1024px tablet widths:
@@ -98,7 +119,7 @@ Visual cleanliness verified at 1280px laptop and 1024px tablet widths:
 
 ## Deployment
 
-The demo is a static export hosted on GitHub Pages at https://strawhat0luffy.github.io/metaract-schooldesk/. Every push to `main` builds and deploys through `.github/workflows/deploy.yml`.
+The frontend is a static export hosted on GitHub Pages at https://strawhat0luffy.github.io/metaract-schooldesk/. Every push to `main` builds and deploys through `.github/workflows/deploy.yml`, passing the `NEXT_PUBLIC_REMINDER_API_URL` repository variable into the build. The reminder backend is deployed separately to Cloudflare Workers as described in [`worker/README.md`](worker/README.md).
 
 To reproduce the Pages build locally:
 

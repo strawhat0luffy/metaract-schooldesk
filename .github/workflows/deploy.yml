@@ -34,7 +34,7 @@ jobs:
         run: npm run build
         env:
           NEXT_PUBLIC_BASE_PATH: /metaract-schooldesk
-          NEXT_PUBLIC_DEMO_WHATSAPP_NUMBER: ${{ vars.NEXT_PUBLIC_DEMO_WHATSAPP_NUMBER }}
+          NEXT_PUBLIC_REMINDER_API_URL: ${{ vars.NEXT_PUBLIC_REMINDER_API_URL }}
 
       - name: Configure Pages
         uses: actions/configure-pages@v6
