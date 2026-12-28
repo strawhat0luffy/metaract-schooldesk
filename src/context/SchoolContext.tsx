@@ -21,6 +21,7 @@ import {
   formatTime12h,
   getNowTimeLabel,
 } from "@/lib/format";
+import { formatWhatsAppNumberForDisplay } from "@/lib/whatsapp";
 import {
   createInitialSeedData,
   PRIYA_NAIR_ID,
@@ -144,7 +145,7 @@ interface SchoolContextValue {
     mode: PaymentMode,
     referenceNote?: string
   ) => FeeReceipt | null;
-  sendFeeReminder: (studentId: string) => void;
+  sendFeeReminder: (studentId: string, demoNumber?: string) => void;
   updateSchoolProfile: (schoolName: string, principalName: string) => void;
   dismissDemoBanner: () => void;
   resetDemo: () => void;
@@ -816,17 +817,20 @@ export function SchoolProvider({ children }: { children: React.ReactNode }) {
   );
 
   const sendFeeReminder = useCallback(
-    (studentId: string) => {
+    (studentId: string, demoNumber?: string) => {
       const prevData = data;
       const student = data.students.find((s) => s.id === studentId);
       if (!student) return;
       const balance = Math.max(0, student.totalFee - student.paidFee);
       if (balance <= 0) return;
 
+      const demoRoute = demoNumber
+        ? ` via demo number ${formatWhatsAppNumberForDisplay(demoNumber)}`
+        : "";
       const logEntry = makeLogEntry(
         "Ramesh Tiwari",
         "Office Clerk",
-        `Fee reminder sent on WhatsApp to ${student.parentName} (${student.name}, ${student.className}) for ${formatINR(balance)}`,
+        `Fee reminder opened in WhatsApp for ${student.parentName} (${student.name}, ${student.className}) for ${formatINR(balance)} due${demoRoute}`,
         "Fees"
       );
 
@@ -836,7 +840,9 @@ export function SchoolProvider({ children }: { children: React.ReactNode }) {
       });
 
       showToast(
-        `WhatsApp fee reminder logged for ${student.parentName} (${formatINR(balance)} due)`,
+        demoNumber
+          ? `Opening WhatsApp for ${student.parentName} (${formatINR(balance)} due) - demo number ${formatWhatsAppNumberForDisplay(demoNumber)}`
+          : `Opening WhatsApp for ${student.parentName} (${formatINR(balance)} due)`,
         prevData
       );
     },

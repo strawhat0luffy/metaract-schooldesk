@@ -1,9 +1,10 @@
 "use client";
 
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Bell,
   Check,
+  ExternalLink,
   MessageCircle,
   Printer,
   Send,
@@ -19,6 +20,14 @@ import {
   numberToIndianWords,
 } from "@/lib/format";
 import {
+  buildFeeReminderMessage,
+  buildWhatsAppUrl,
+  loadInitialDemoWhatsAppNumber,
+  normalizeWhatsAppNumber,
+  openWhatsApp,
+  saveDemoWhatsAppNumber,
+} from "@/lib/whatsapp";
+import {
   ClassName,
   PaymentMode,
   Student,
@@ -30,6 +39,20 @@ function getFeeStatus(student: Student): "Paid" | "Partial" | "Overdue" {
   if (balance === 0) return "Paid";
   if (student.paidFee === 0) return "Overdue";
   return "Partial";
+}
+
+/** Renders the *bold* markers used in WhatsApp messages as real bold text. */
+function renderWhatsAppPreview(text: string): React.ReactNode[] {
+  return text.split(/(\*[^*\n]+\*)/g).map((part, index) => {
+    if (part.length > 2 && part.startsWith("*") && part.endsWith("*")) {
+      return (
+        <strong key={index} className="font-semibold">
+          {part.slice(1, -1)}
+        </strong>
+      );
+    }
+    return <React.Fragment key={index}>{part}</React.Fragment>;
+  });
 }
 
 export function StudentsFeesScreen() {
@@ -59,6 +82,23 @@ export function StudentsFeesScreen() {
   const [paymentMode, setPaymentMode] = useState<PaymentMode>("UPI");
   const [paymentRef, setPaymentRef] = useState<string>("");
   const [reminderStudent, setReminderStudent] = useState<Student | null>(null);
+  const [demoNumberInput, setDemoNumberInput] = useState<string>("");
+  const [reminderNumberError, setReminderNumberError] = useState<string | null>(
+    null
+  );
+  const demoNumberInputRef = useRef<HTMLInputElement>(null);
+
+  const reminderMessage = useMemo(
+    () =>
+      reminderStudent
+        ? buildFeeReminderMessage({
+            schoolName: data.schoolName,
+            student: reminderStudent,
+            monthLabel: DEMO_MONTH_LABEL,
+          })
+        : "",
+    [data.schoolName, reminderStudent]
+  );
 
   const classStudents = useMemo(
     () => data.students.filter((s) => s.className === selectedClass),
@@ -123,9 +163,29 @@ export function StudentsFeesScreen() {
     }
   };
 
+  const openReminderModal = (student: Student) => {
+    setDemoNumberInput(loadInitialDemoWhatsAppNumber());
+    setReminderNumberError(null);
+    setReminderStudent(student);
+  };
+
   const handleConfirmSendReminder = () => {
     if (!reminderStudent) return;
-    sendFeeReminder(reminderStudent.id);
+    const demoNumber = normalizeWhatsAppNumber(demoNumberInput);
+    if (!demoNumber) {
+      setReminderNumberError(
+        demoNumberInput.trim()
+          ? "That number doesn't look right. Use a 10-digit Indian mobile number or include the country code."
+          : "Enter the one WhatsApp number that should receive demo reminders."
+      );
+      demoNumberInputRef.current?.focus();
+      return;
+    }
+
+    saveDemoWhatsAppNumber(demoNumber);
+    const url = buildWhatsAppUrl(demoNumber, reminderMessage);
+    openWhatsApp(url);
+    sendFeeReminder(reminderStudent.id, demoNumber);
     setReminderStudent(null);
   };
 
@@ -464,7 +524,7 @@ export function StudentsFeesScreen() {
                               </button>
                               <button
                                 type="button"
-                                onClick={() => setReminderStudent(student)}
+                                onClick={() => openReminderModal(student)}
                                 className="inline-flex items-center gap-1 rounded-lg border border-[#CBD5E1] bg-white px-3 py-1.5 text-[13px] font-medium text-[#334155] hover:bg-[#F8FAFC] cursor-pointer whitespace-nowrap"
                               >
                                 <Bell className="h-3.5 w-3.5" />
@@ -725,17 +785,18 @@ export function StudentsFeesScreen() {
         </div>
       )}
 
-      {/* MODAL 3: WhatsApp Fee Reminder Preview */}
+      {/* MODAL 3: Live WhatsApp Fee Reminder */}
       {reminderStudent && (
         <div
           className="no-print fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 p-4"
           onClick={() => setReminderStudent(null)}
         >
           <div
-            className="w-full max-w-lg rounded-xl border border-[#E2E8F0] bg-white shadow-xl"
+            className="flex max-h-[calc(100vh-2rem)] w-full max-w-lg flex-col rounded-xl border border-[#E2E8F0] bg-white shadow-xl"
             onClick={(e) => e.stopPropagation()}
             role="dialog"
             aria-modal="true"
+            aria-labelledby="fee-reminder-title"
           >
             <div className="flex items-center justify-between border-b border-[#E2E8F0] px-6 py-4">
               <div className="flex items-center gap-2.5">
@@ -743,12 +804,15 @@ export function StudentsFeesScreen() {
                   <MessageCircle className="h-5 w-5" />
                 </div>
                 <div>
-                  <h2 className="text-[17px] font-semibold text-[#0F172A]">
-                    WhatsApp Fee Reminder Preview
+                  <h2
+                    id="fee-reminder-title"
+                    className="text-[17px] font-semibold text-[#0F172A]"
+                  >
+                    Send WhatsApp Fee Reminder
                   </h2>
-                  <p className="text-[13px] text-[#64748B] tabular-nums">
-                    To: {reminderStudent.parentName} ·{" "}
-                    {reminderStudent.parentPhone}
+                  <p className="text-[13px] text-[#64748B]">
+                    To parent: {reminderStudent.parentName} ·{" "}
+                    {reminderStudent.name} ({reminderStudent.className})
                   </p>
                 </div>
               </div>
@@ -762,59 +826,94 @@ export function StudentsFeesScreen() {
               </button>
             </div>
 
-            <div className="px-6 py-5">
+            <div className="overflow-y-auto px-6 py-5">
               <div className="rounded-xl border border-[#BBF7D0] bg-[#ECFDF5]/70 p-4 text-[14px] leading-relaxed text-[#0F172A]">
-                <p>
-                  Namaste {reminderStudent.parentName},
-                  <br />
-                  <br />
-                  Gentle reminder from{" "}
-                  <span className="font-semibold">{data.schoolName}</span>{" "}
-                  regarding the pending {DEMO_MONTH_LABEL} school fee for{" "}
-                  <span className="font-semibold">{reminderStudent.name}</span>{" "}
-                  ({reminderStudent.className}, Roll No.{" "}
-                  {reminderStudent.rollNo}).
-                  <br />
-                  <br />
-                  Total Fee:{" "}
-                  <span className="font-semibold tabular-nums">
-                    {formatINR(reminderStudent.totalFee)}
+                <p className="whitespace-pre-line">
+                  {renderWhatsAppPreview(reminderMessage)}
+                </p>
+              </div>
+
+              <div className="mt-4 rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label
+                    htmlFor="demo-whatsapp-number"
+                    className="text-[13px] font-semibold text-[#0F172A]"
+                  >
+                    Demo routing number
+                  </label>
+                  <span className="inline-flex items-center gap-1.5 rounded-full bg-[#DCFCE7] px-2.5 py-0.5 text-[11px] font-semibold text-[#166534]">
+                    <span className="h-1.5 w-1.5 rounded-full bg-[#16A34A]" />
+                    One number for all reminders
                   </span>
-                  <br />
-                  Paid:{" "}
-                  <span className="font-semibold tabular-nums">
-                    {formatINR(reminderStudent.paidFee)}
-                  </span>
-                  <br />
-                  Balance Due:{" "}
-                  <span className="font-bold text-[#B91C1C] tabular-nums">
-                    {formatINR(
-                      reminderStudent.totalFee - reminderStudent.paidFee
-                    )}
-                  </span>
-                  <br />
-                  <br />
-                  Kindly deposit the balance at the school accounts office between 8:30 AM and 1:30 PM. Thank you.
+                </div>
+                <input
+                  ref={demoNumberInputRef}
+                  id="demo-whatsapp-number"
+                  type="tel"
+                  inputMode="tel"
+                  autoComplete="tel"
+                  value={demoNumberInput}
+                  onChange={(e) => {
+                    setDemoNumberInput(e.target.value);
+                    if (reminderNumberError) setReminderNumberError(null);
+                  }}
+                  placeholder="e.g. 98765 43210 or 919876543210"
+                  aria-invalid={Boolean(reminderNumberError)}
+                  aria-describedby={
+                    reminderNumberError
+                      ? "demo-whatsapp-help demo-whatsapp-error"
+                      : "demo-whatsapp-help"
+                  }
+                  className={`mt-2 w-full rounded-lg border bg-white px-3.5 py-2.5 text-[15px] text-[#0F172A] outline-none transition-colors placeholder:text-[#94A3B8] focus:border-[#15803D] focus:ring-2 focus:ring-[#15803D]/20 ${
+                    reminderNumberError
+                      ? "border-[#DC2626]"
+                      : "border-[#CBD5E1]"
+                  }`}
+                />
+                {reminderNumberError ? (
+                  <p
+                    id="demo-whatsapp-error"
+                    role="alert"
+                    className="mt-1.5 text-[13px] font-medium text-[#B91C1C]"
+                  >
+                    {reminderNumberError}
+                  </p>
+                ) : null}
+                <p
+                  id="demo-whatsapp-help"
+                  className="mt-1.5 text-[12.5px] leading-relaxed text-[#64748B]"
+                >
+                  Demo mode: every fee reminder goes to this single WhatsApp
+                  number instead of each parent&apos;s saved contact. Enter a
+                  10-digit Indian mobile number or include the country code.
+                  Saved on this device.
                 </p>
               </div>
             </div>
 
-            <div className="flex justify-end gap-2.5 border-t border-[#E2E8F0] px-6 py-3.5">
-              <button
-                type="button"
-                onClick={() => setReminderStudent(null)}
-                className="rounded-lg border border-[#E2E8F0] bg-white px-4 py-2 text-[15px] font-medium text-[#334155] hover:bg-slate-50 cursor-pointer"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                onClick={handleConfirmSendReminder}
-                className="inline-flex items-center gap-2 rounded-lg bg-[#1B365D] px-5 py-2 text-[15px] font-medium text-white hover:bg-[#152A4A] cursor-pointer"
-              >
-                <Send className="h-4 w-4" />
-                Send Reminder &amp; Log
-              </button>
+            <div className="border-t border-[#E2E8F0] px-6 py-3.5">
+              <p className="mb-2.5 text-[12px] leading-snug text-[#64748B]">
+                Opens WhatsApp with the message ready to send. Nothing is sent
+                until you press send inside WhatsApp.
+              </p>
+              <div className="flex justify-end gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => setReminderStudent(null)}
+                  className="rounded-lg border border-[#E2E8F0] bg-white px-4 py-2 text-[15px] font-medium text-[#334155] hover:bg-slate-50 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={handleConfirmSendReminder}
+                  className="inline-flex items-center gap-2 rounded-lg bg-[#15803D] px-5 py-2 text-[15px] font-medium text-white hover:bg-[#166534] cursor-pointer"
+                >
+                  <Send className="h-4 w-4" />
+                  Send on WhatsApp
+                  <ExternalLink className="h-3.5 w-3.5 opacity-80" />
+                </button>
+              </div>
             </div>
           </div>
         </div>
