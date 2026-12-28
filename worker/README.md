@@ -60,9 +60,9 @@ Bulk sends are processed one at a time with a short gap between messages (`SEND_
 
 CallMeBot is a free personal-use WhatsApp relay. It sends from your own WhatsApp account to a number that has opted in by messaging its bot.
 
-1. On the friend's phone, save the CallMeBot bot number: **+34 644 59 71 67**.
+1. On the friend's phone, save the CallMeBot bot number: **+34 644 44 21 48** (this is the current number listed on callmebot.com).
 2. Send that WhatsApp account this exact message: `I allow callmebot to send me messages`.
-3. The bot replies with an API key. Keep it private.
+3. The bot replies with a message like `API Activated for your phone number. Your APIKEY is 123123`. Keep that key private. CallMeBot's instructions say to wait up to 2 minutes; if nothing arrives, try again after 24 hours.
 4. From the `worker/` folder, add the two Worker secrets (use the friend's number with country code and no `+` or spaces):
 
    ```bash
