@@ -5,14 +5,15 @@ workers_dev = true
 preview_urls = false
 
 [vars]
-REMINDER_PROVIDER = "callmebot"
+REMINDER_PROVIDER = "twilio"
 ALLOWED_ORIGINS = "https://strawhat0luffy.github.io,http://localhost:3000,http://127.0.0.1:4173"
 SEND_DELAY_MS = "1200"
 
 # Secrets (set with `npx wrangler secret put <NAME>`, never commit them):
-#   DEMO_WHATSAPP_NUMBER  - the single friend/demo WhatsApp number, with country code
-#   CALLMEBOT_API_KEY     - CallMeBot key for that same number
+#   TWILIO_ACCOUNT_SID     - Twilio Account SID
+#   TWILIO_AUTH_TOKEN      - Twilio Auth Token
+#   TWILIO_WHATSAPP_FROM   - e.g. whatsapp:+14155238886 (Twilio WhatsApp sandbox)
+#   DEMO_WHATSAPP_NUMBER   - the single friend/demo WhatsApp number, with country code
 #
-# Optional Twilio provider instead of CallMeBot:
-#   REMINDER_PROVIDER=twilio (set as a var), TWILIO_ACCOUNT_SID,
-#   TWILIO_AUTH_TOKEN, TWILIO_WHATSAPP_FROM
+# CallMeBot alternative: set REMINDER_PROVIDER = "callmebot" above and set
+#   DEMO_WHATSAPP_NUMBER + CALLMEBOT_API_KEY instead.

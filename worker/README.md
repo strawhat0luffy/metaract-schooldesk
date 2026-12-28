@@ -5,6 +5,7 @@ A small Cloudflare Worker that lets the SchoolDesk demo send fee reminders to **
 ## How it works
 
 - `GET /api/health` — returns `{ ok, service, configured, provider }`. Never returns secrets or the phone number.
+- Twilio is the default provider (`REMINDER_PROVIDER = "twilio"`); CallMeBot remains available as a free fallback.
 - `POST /api/reminders/send` — accepts the school name, month label, and one or more students. The Worker builds each personalised message itself, sends every message to `DEMO_WHATSAPP_NUMBER`, and returns a per-student result.
 - The browser does not choose a destination number. There is no number field in the UI and no `wa.me` click-to-chat flow.
 - After a successful send, the demo records the reminder in its local activity log and shows a confirmation toast.
@@ -56,18 +57,20 @@ Bulk sends are processed one at a time with a short gap between messages (`SEND_
 | `502` | The provider rejected or failed the request. |
 | `503` | Server is missing provider secrets. |
 
-## Provider setup: CallMeBot (default, free)
+## Provider setup: Twilio (default, fastest)
 
-CallMeBot is a free personal-use WhatsApp relay. It sends from your own WhatsApp account to a number that has opted in by messaging its bot.
+Twilio's WhatsApp sandbox is the quickest reliable route for a live demo. It needs a free Twilio trial account and a one-time sandbox join from the destination phone.
 
-1. On the friend's phone, save the CallMeBot bot number: **+34 644 44 21 48** (this is the current number listed on callmebot.com).
-2. Send that WhatsApp account this exact message: `I allow callmebot to send me messages`.
-3. The bot replies with a message like `API Activated for your phone number. Your APIKEY is 123123`. Keep that key private. CallMeBot's instructions say to wait up to 2 minutes; if nothing arrives, try again after 24 hours.
-4. From the `worker/` folder, add the two Worker secrets (use the friend's number with country code and no `+` or spaces):
+1. Create or sign in to a Twilio account and open **Messaging → Try it out → Send a WhatsApp message**.
+2. Copy the **Account SID** and **Auth Token** from the Twilio Console.
+3. On the destination phone (`DEMO_WHATSAPP_NUMBER`), send the sandbox join message shown on that page — for example `join <sandbox-code>` — to **+1 415 523 8886** on WhatsApp.
+4. From the `worker/` folder, set the Worker secrets (the sandbox sender is always `whatsapp:+14155238886`):
 
    ```bash
-   npx wrangler secret put DEMO_WHATSAPP_NUMBER
-   npx wrangler secret put CALLMEBOT_API_KEY
+   npx wrangler secret put TWILIO_ACCOUNT_SID
+   npx wrangler secret put TWILIO_AUTH_TOKEN
+   npx wrangler secret put TWILIO_WHATSAPP_FROM   # whatsapp:+14155238886
+   npx wrangler secret put DEMO_WHATSAPP_NUMBER   # destination with country code, no +
    ```
 
 5. Deploy:
@@ -76,22 +79,24 @@ CallMeBot is a free personal-use WhatsApp relay. It sends from your own WhatsApp
    npx wrangler deploy
    ```
 
-`wrangler.toml` defaults to `REMINDER_PROVIDER = "callmebot"`. The phone parameter sent to CallMeBot is always `DEMO_WHATSAPP_NUMBER` and the API key must belong to that same number — CallMeBot only delivers to the number that enabled it.
+`wrangler.toml` defaults to `REMINDER_PROVIDER = "twilio"`. Trial messages arrive immediately with a small "sent via Twilio trial" footer. A custom sender that removes the footer needs a Twilio WhatsApp sender approved by Meta and a paid Twilio setup.
 
-CallMeBot is fine for a free client demo, but it is a personal-use relay with no delivery guarantee or SLA. If the friend's WhatsApp session or the bot changes, messages can stop until re-enabled. For a paid, production-grade setup, switch to the Twilio provider below.
+## Provider setup: CallMeBot (free fallback)
 
-## Provider setup: Twilio (alternative)
+CallMeBot is a free personal-use WhatsApp relay, but activation can be unreliable: if the bot does not reply within 2 minutes, its instructions say to try again after 24 hours.
 
-Set these secrets and change the provider variable:
+1. On the friend's phone, save the CallMeBot bot number: **+34 644 44 21 48**.
+2. Send that WhatsApp account this exact message: `I allow callmebot to send me messages`.
+3. The bot replies with a message like `API Activated for your phone number. Your APIKEY is 123123`. Keep that key private.
+4. Set `REMINDER_PROVIDER = "callmebot"` in `wrangler.toml`, then set the secrets:
 
-```bash
-npx wrangler secret put TWILIO_ACCOUNT_SID
-npx wrangler secret put TWILIO_AUTH_TOKEN
-npx wrangler secret put TWILIO_WHATSAPP_FROM
-npx wrangler secret put DEMO_WHATSAPP_NUMBER
-```
+   ```bash
+   npx wrangler secret put DEMO_WHATSAPP_NUMBER
+   npx wrangler secret put CALLMEBOT_API_KEY
+   npx wrangler deploy
+   ```
 
-Set `REMINDER_PROVIDER = "twilio"` in `wrangler.toml`. For a free trial demo, `TWILIO_WHATSAPP_FROM` can be the Twilio sandbox number `whatsapp:+14155238886`; the destination number must have joined the sandbox. A custom sender needs a Twilio WhatsApp sender approved by Meta.
+The phone parameter sent to CallMeBot is always `DEMO_WHATSAPP_NUMBER` and the API key must belong to that same number — CallMeBot only delivers to the number that enabled it.
 
 ## Configuration
 
@@ -99,7 +104,7 @@ Non-secret variables live in `wrangler.toml`:
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `REMINDER_PROVIDER` | `callmebot` | `callmebot`, `twilio`, or `mock`. |
+| `REMINDER_PROVIDER` | `twilio` | `twilio`, `callmebot`, or `mock`. |
 | `ALLOWED_ORIGINS` | GitHub Pages + local dev origins | Comma-separated browser origins allowed by CORS. |
 | `SEND_DELAY_MS` | `1200` | Gap between bulk messages. |
 | `RATE_LIMIT_PER_IP` | `60` | Messages per IP per 10 minutes. |

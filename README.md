@@ -49,27 +49,29 @@ In **Principal → Students & Fees → Fee Register**, every overdue or partial 
 
 ### Backend setup
 
-The backend is a Cloudflare Worker in [`worker/`](worker/README.md) that sends through CallMeBot (free, personal-use WhatsApp relay) by default, with Twilio as an alternative. See [`worker/README.md`](worker/README.md) for full setup, API, and security notes.
+The backend is a Cloudflare Worker in [`worker/`](worker/README.md). It sends through the **Twilio WhatsApp sandbox** by default, with CallMeBot as a free fallback. See [`worker/README.md`](worker/README.md) for full setup, API, and security notes.
 
-1. Get a CallMeBot key for the friend's demo WhatsApp number (instructions in `worker/README.md`).
+1. In Twilio Console → **Messaging → Try it out → Send a WhatsApp message**, copy the Account SID and Auth Token, and have the destination phone send the sandbox join message to **+1 415 523 8886**.
 2. Deploy the Worker and set its secrets:
 
    ```bash
    cd worker
    npm install
+   npx wrangler secret put TWILIO_ACCOUNT_SID
+   npx wrangler secret put TWILIO_AUTH_TOKEN
+   npx wrangler secret put TWILIO_WHATSAPP_FROM   # whatsapp:+14155238886
    npx wrangler secret put DEMO_WHATSAPP_NUMBER
-   npx wrangler secret put CALLMEBOT_API_KEY
    npx wrangler deploy
    ```
 
-3. Add a GitHub Actions repository **variable** `NEXT_PUBLIC_REMINDER_API_URL` with the deployed Worker URL (for example `https://metaract-schooldesk-reminders.<subdomain>.workers.dev`).
-4. Push to `main` so the Pages workflow rebuilds the demo with that URL.
+3. The deployed Worker URL is `https://metaract-schooldesk-reminders.metaract-schooldesk-reminders.workers.dev`. It is wired into the Pages build through the GitHub Actions repository **variable** `NEXT_PUBLIC_REMINDER_API_URL`.
+4. After changing secrets, no rebuild is needed; after changing the Worker URL, rerun the Pages workflow or push to `main`.
 
 For local development against a mock Worker that sends nothing:
 
 ```bash
 cd worker
-npx wrangler dev --port 8787 --var REMINDER_PROVIDER:mock --var DEMO_WHATSAPP_NUMBER:919876543210 --var CALLMEBOT_API_KEY:test-key
+npx wrangler dev --port 8787 --var REMINDER_PROVIDER:mock --var DEMO_WHATSAPP_NUMBER:919876543210
 # in a second terminal, from the repo root:
 $env:NEXT_PUBLIC_REMINDER_API_URL='http://127.0.0.1:8787'; npm run build
 ```
